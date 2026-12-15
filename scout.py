@@ -6,7 +6,7 @@ from google import genai
 from pydantic import BaseModel, Field
 
 # --- Configuration ---
-MIN_BOUNTY_USD = 50.0
+MIN_BOUNTY_USD = 10.0
 MIN_REPO_STARS = 50
 MAX_EXISTING_CLAIMS = 2
 SEEN_FILE = "seen_issues.json"
