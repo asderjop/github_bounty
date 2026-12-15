@@ -2,8 +2,8 @@ name: BountyHub Scout
 
 on:
   schedule:
-    - cron: "0 */4 * * *" # Runs every 4 hours
-  workflow_dispatch:       # Allows manual runs from the Actions tab
+    - cron: "23 */4 * * *" # Runs at 01:23, 05:23, 09:23, 13:23, 17:23, 21:23 CET
+  workflow_dispatch:
 
 jobs:
   run-scout:
