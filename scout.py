@@ -116,6 +116,7 @@ def send_discord_alert(issue: dict, amount: float, stars: int, eval_data: Bounty
 
 
 def main():
+    requests.post(DISCORD_WEBHOOK_URL, json={"content": "✅ Bounty Scout webhook test!"}, timeout=10).raise_for_status()
     seen = load_seen()
     query = "is:issue is:open commenter:bountyhub-bot"
     search_url = "https://api.github.com/search/issues"
