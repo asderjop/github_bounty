@@ -4,6 +4,7 @@ import re
 import requests
 from google import genai
 from pydantic import BaseModel, Field
+import time
 
 # --- Configuration ---
 MIN_BOUNTY_USD = 10.0
@@ -52,6 +53,9 @@ def extract_bounty_amount(comments: list) -> float:
     return 0.0
 
 
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
+
+
 def evaluate_with_gemini(issue: dict, comments: list, amount: float) -> BountyEvaluation:
     recent_comments = "\n---\n".join(
         f"{c['user']['login']}: {c['body'][:600]}" for c in comments[-8:]
@@ -72,15 +76,24 @@ def evaluate_with_gemini(issue: dict, comments: list, amount: float) -> BountyEv
     {recent_comments}
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": BountyEvaluation,
-        },
-    )
-    return BountyEvaluation.model_validate_json(response.text)
+    last_error = None
+    for model_name in MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": BountyEvaluation,
+                },
+            )
+            return BountyEvaluation.model_validate_json(response.text)
+        except Exception as e:
+            last_error = e
+            print(f"  -> {model_name} failed ({e}), trying next model...")
+            time.sleep(2)
+
+    raise last_error
 
 
 def send_discord_alert(issue: dict, amount: float, stars: int, eval_data: BountyEvaluation):
