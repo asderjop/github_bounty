@@ -1,16 +1,28 @@
 import json
 import os
 import re
+import time
 import requests
 from google import genai
 from pydantic import BaseModel, Field
-import time
 
 # --- Configuration ---
-MIN_BOUNTY_USD = 10.0
-MIN_REPO_STARS = 50
-MAX_EXISTING_CLAIMS = 2
+MIN_BOUNTY_USD = 30.0
+MIN_REPO_STARS = 10
+MAX_EXISTING_CLAIMS = 3
 SEEN_FILE = "seen_issues.json"
+
+SEARCH_QUERIES = [
+    "is:issue is:open commenter:bountyhub-bot",
+    'is:issue is:open label:"💎 Bounty"',
+]
+
+MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+]
 
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 DISCORD_WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
@@ -26,7 +38,7 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 
 class BountyEvaluation(BaseModel):
     viable: bool = Field(description="True only if funded, not taken, and reasonable scope.")
-    is_funded: bool = Field(description="False if the bounty is only 'Promised' or unescrowed.")
+    is_funded: bool = Field(description="True by default unless explicitly marked 'Promised' or unescrowed.")
     is_available: bool = Field(description="False if a maintainer said it is taken, assigned, or closed to PRs.")
     summary: str = Field(description="2-sentence plain English summary of the task and why it is worth doing.")
     tech_stack: str = Field(description="Main languages or frameworks required (e.g., Python, C++, React).")
@@ -44,16 +56,21 @@ def save_seen(seen: set):
         json.dump(sorted(list(seen)), f, indent=2)
 
 
-def extract_bounty_amount(comments: list) -> float:
+def extract_bounty_amount(issue: dict, comments: list) -> float:
+    # 1. Check Algora / bounty labels (e.g., "$100" or "$1,000")
+    for label in issue.get("labels", []):
+        match = re.search(r"\$(\d+(?:,\d{3})*(?:\.\d{2})?)", label["name"])
+        if match:
+            return float(match.group(1).replace(",", ""))
+
+    # 2. Check bountyhub-bot or algora bot comments
     for c in comments:
-        if c["user"]["login"].lower() == "bountyhub-bot":
-            match = re.search(r"\$(\d+(?:\.\d{2})?)", c["body"])
+        user = c["user"]["login"].lower()
+        if user in ("bountyhub-bot", "algora-pbc", "algora-bot"):
+            match = re.search(r"\$(\d+(?:,\d{3})*(?:\.\d{2})?)", c["body"])
             if match:
-                return float(match.group(1))
+                return float(match.group(1).replace(",", ""))
     return 0.0
-
-
-MODELS = ["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
 
 def evaluate_with_gemini(issue: dict, comments: list, amount: float) -> BountyEvaluation:
@@ -61,11 +78,12 @@ def evaluate_with_gemini(issue: dict, comments: list, amount: float) -> BountyEv
         f"{c['user']['login']}: {c['body'][:600]}" for c in comments[-8:]
     )
     prompt = f"""
-    Evaluate this GitHub BountyHub issue for a solo robotics/CS student looking for $50-$200 tasks.
-    Reject it (viable=False) if:
-    1. A maintainer says it is already assigned, spoken for, or no new PRs will be accepted.
-    2. It is a massive full-stack architectural rewrite for a small payout.
-    3. It explicitly says the bounty is unescrowed / "Promised" only.
+    Evaluate this GitHub bounty issue for a solo robotics/CS student.
+    Set is_funded=True BY DEFAULT unless the text explicitly says "Promised" or "not paid in advance".
+    Set viable=False ONLY if:
+    1. A maintainer explicitly says it is already assigned, spoken for, or no new PRs will be accepted.
+    2. It is a massive multi-week architectural rewrite for under $100.
+    3. It explicitly states the bounty is unescrowed / "Promised" only.
 
     Title: {issue['title']}
     Bounty: ${amount}
@@ -117,19 +135,23 @@ def send_discord_alert(issue: dict, amount: float, stars: int, eval_data: Bounty
 
 def main():
     seen = load_seen()
-    query = "is:issue is:open commenter:bountyhub-bot"
     search_url = "https://api.github.com/search/issues"
-    res = requests.get(
-        search_url,
-        headers=GH_HEADERS,
-        params={"q": query, "sort": "updated", "order": "desc", "per_page": 25},
-        timeout=15,
-    )
-    res.raise_for_status()
-    issues = res.json().get("items", [])
+    issues_by_url = {}
 
-    for issue in issues:
-        issue_url = issue["html_url"]
+    for query in SEARCH_QUERIES:
+        res = requests.get(
+            search_url,
+            headers=GH_HEADERS,
+            params={"q": query, "sort": "updated", "order": "desc", "per_page": 50},
+            timeout=15,
+        )
+        res.raise_for_status()
+        for item in res.json().get("items", []):
+            issues_by_url[item["html_url"]] = item
+
+    print(f"Found {len(issues_by_url)} unique issues across queries.")
+
+    for issue_url, issue in issues_by_url.items():
         if issue_url in seen:
             continue
 
@@ -154,22 +176,32 @@ def main():
         comments = comments_res.json()
 
         # Hard filter 3: Minimum payout
-        amount = extract_bounty_amount(comments)
+        amount = extract_bounty_amount(issue, comments)
         if amount < MIN_BOUNTY_USD:
             seen.add(issue_url)
             continue
 
-        # Hard filter 4: Too many people already claiming
-        claim_count = sum(1 for c in comments if "@bountyhub" in c["body"].lower())
+        # Hard filter 4: Too many people already claiming (BountyHub or Algora)
+        claim_count = sum(
+            1
+            for c in comments
+            if "@bountyhub" in c["body"].lower() or "/attempt" in c["body"].lower()
+        )
         if claim_count > MAX_EXISTING_CLAIMS:
             seen.add(issue_url)
             continue
 
         # Soft filter: Gemini triage
+        print(f"[EVALUATING] {issue_url} (${amount:.0f}, {stars} stars, {claim_count} claims)")
         try:
             evaluation = evaluate_with_gemini(issue, comments, amount)
+            print(
+                f"  -> viable={evaluation.viable}, funded={evaluation.is_funded}, "
+                f"available={evaluation.is_available}"
+            )
             if evaluation.viable and evaluation.is_funded and evaluation.is_available:
                 send_discord_alert(issue, amount, stars, evaluation)
+                print("  -> Sent to Discord!")
         except Exception as e:
             print(f"Error evaluating {issue_url}: {e}")
             continue
