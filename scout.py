@@ -66,7 +66,7 @@ def extract_bounty_amount(issue: dict, comments: list) -> float:
     # 2. Check bountyhub-bot or algora bot comments
     for c in comments:
         user = c["user"]["login"].lower()
-        if user in ("bountyhub-bot", "algora-pbc", "algora-bot"):
+        if "bountyhub" in user or "algora" in user:
             match = re.search(r"\$(\d+(?:,\d{3})*(?:\.\d{2})?)", c["body"])
             if match:
                 return float(match.group(1).replace(",", ""))
@@ -199,7 +199,7 @@ def main():
                 f"  -> viable={evaluation.viable}, funded={evaluation.is_funded}, "
                 f"available={evaluation.is_available}"
             )
-            if evaluation.viable and evaluation.is_funded and evaluation.is_available:
+            if evaluation.is_funded and evaluation.is_available:
                 send_discord_alert(issue, amount, stars, evaluation)
                 print("  -> Sent to Discord!")
         except Exception as e:
